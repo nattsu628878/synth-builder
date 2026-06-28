@@ -1,0 +1,8 @@
+[package]
+name = "bevy_app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+audio_engine = { path = "../../crates/audio_engine" }
+bevy = "0.17.2"

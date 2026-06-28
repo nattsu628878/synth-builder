@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "apps/bevy_app",
+    "crates/audio_engine", "learning/audio_basics",
+]
+resolver = "2"
+
