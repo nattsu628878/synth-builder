@@ -233,6 +233,10 @@ pub struct SharedParams {
     /// LFO（フィルタカットオフを変調）: レート(Hz)とデプス(0..1)。
     pub lfo_rate: AtomicF32,
     pub lfo_depth: AtomicF32,
+    /// MIDI Velocity（0..1に正規化）。ノートごとの強弱をゲインへ反映する。
+    pub velocity: AtomicF32,
+    /// MIDI入力ポートへ接続できているか（UI表示用）。
+    pub midi_connected: AtomicBool,
 }
 
 impl SharedParams {
@@ -250,6 +254,8 @@ impl SharedParams {
             release: AtomicF32::new(0.2),
             lfo_rate: AtomicF32::new(2.0),
             lfo_depth: AtomicF32::new(0.0),
+            velocity: AtomicF32::new(1.0),
+            midi_connected: AtomicBool::new(false),
         })
     }
 }
@@ -469,6 +475,7 @@ pub fn process_voice(voice: &mut Voice, shared: &SharedParams, sample_rate: f32)
     let release = shared.release.load(Ordering::Relaxed);
     let lfo_rate = shared.lfo_rate.load(Ordering::Relaxed);
     let lfo_depth = shared.lfo_depth.load(Ordering::Relaxed);
+    let velocity = shared.velocity.load(Ordering::Relaxed);
 
     let osc = osc_step(&mut voice.osc_phase, freq, sample_rate, waveform);
 
@@ -482,7 +489,7 @@ pub fn process_voice(voice: &mut Voice, shared: &SharedParams, sample_rate: f32)
         .env
         .process(gate, attack, decay, sustain, release, sample_rate);
 
-    filtered * env * gain
+    filtered * env * gain * velocity
 }
 
 fn fill_buffer(data: &mut [f32], channels: usize, shared: &SharedParams, voice: &mut Voice, sample_rate: f32) {
@@ -492,6 +499,170 @@ fn fill_buffer(data: &mut [f32], channels: usize, shared: &SharedParams, voice: 
             *out = sample;
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// Phase 3: 演奏できるシンセ（MIDI入力・Note On/Off・Velocity・レガート）。
+// ---------------------------------------------------------------------
+
+/// MIDIノート番号(0..127)を周波数(Hz)へ変換する（A4=69=440Hz、十二平均律）。
+pub fn midi_note_to_freq(note: u8) -> f32 {
+    440.0 * 2f32.powf((note as f32 - 69.0) / 12.0)
+}
+
+/// note_on/note_offを適用した結果、シンセ側で何をすべきか。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NoteAction {
+    /// 無音状態から新しい音が鳴る: エンベロープを retrigger する。
+    Retrigger { freq: f32, velocity: f32 },
+    /// 既に鳴っている状態で音高だけ変わる（レガート）: エンベロープは retrigger しない。
+    Legato { freq: f32, velocity: f32 },
+    /// 鳴っていたノートを離した結果、他に押さえているノートへ戻る（レガートで継続）。
+    FallbackTo { freq: f32 },
+    /// 最後のノートを離し、無音になる。
+    Silence,
+    /// 現在鳴っている音に影響しない操作（重複note-on、鳴っていないnote-offなど）。
+    Ignored,
+}
+
+/// モノフォニックシンセの「最後に押した音を優先する」ノートスタック。
+/// 複数キーを押した状態で1つ離しても、まだ押さえている音へレガートで戻る。
+#[derive(Debug, Default, Clone)]
+pub struct NoteStack {
+    held: Vec<u8>,
+}
+
+impl NoteStack {
+    pub fn note_on(&mut self, note: u8, velocity_raw: u8) -> NoteAction {
+        let was_empty = self.held.is_empty();
+        self.held.retain(|&n| n != note);
+        self.held.push(note);
+
+        let freq = midi_note_to_freq(note);
+        let velocity = (velocity_raw as f32 / 127.0).clamp(0.0, 1.0);
+        if was_empty {
+            NoteAction::Retrigger { freq, velocity }
+        } else {
+            NoteAction::Legato { freq, velocity }
+        }
+    }
+
+    pub fn note_off(&mut self, note: u8) -> NoteAction {
+        if !self.held.contains(&note) {
+            return NoteAction::Ignored;
+        }
+        let was_top = self.held.last() == Some(&note);
+        self.held.retain(|&n| n != note);
+
+        if !was_top {
+            return NoteAction::Ignored;
+        }
+        match self.held.last() {
+            Some(&remaining) => NoteAction::FallbackTo {
+                freq: midi_note_to_freq(remaining),
+            },
+            None => NoteAction::Silence,
+        }
+    }
+}
+
+fn apply_note_action(shared: &SharedParams, action: NoteAction) {
+    match action {
+        NoteAction::Retrigger { freq, velocity } => {
+            shared.freq.store(freq, Ordering::Relaxed);
+            shared.velocity.store(velocity, Ordering::Relaxed);
+            shared.gate.store(true, Ordering::Relaxed);
+        }
+        NoteAction::Legato { freq, velocity } => {
+            shared.freq.store(freq, Ordering::Relaxed);
+            shared.velocity.store(velocity, Ordering::Relaxed);
+            // gateは既にtrueのはずなので変更しない（envのretriggerを起こさない）。
+        }
+        NoteAction::FallbackTo { freq } => {
+            shared.freq.store(freq, Ordering::Relaxed);
+        }
+        NoteAction::Silence => {
+            shared.gate.store(false, Ordering::Relaxed);
+        }
+        NoteAction::Ignored => {}
+    }
+}
+
+/// 標準MIDIメッセージ（3バイト、Note On/Off）をパースする。Note On + velocity=0は
+/// 慣例上Note Offとして扱う。対応外のメッセージは`None`。
+fn parse_note_message(bytes: &[u8]) -> Option<(bool, u8, u8)> {
+    if bytes.len() < 3 {
+        return None;
+    }
+    let status = bytes[0] & 0xF0;
+    let note = bytes[1];
+    let velocity = bytes[2];
+    match status {
+        0x90 if velocity > 0 => Some((true, note, velocity)),
+        0x90 => Some((false, note, 0)), // note-on velocity 0 == note-off
+        0x80 => Some((false, note, 0)),
+        _ => None,
+    }
+}
+
+/// 利用可能な最初のMIDI入力ポートへ接続し、Note On/Offを`SharedParams`へ反映し続ける
+/// スレッドを起動する。MIDIデバイスが無い環境でも（このArch機のようにヘッドレスな
+/// 場合を含め）panicせず、ログを出して静かに終了する。
+pub fn spawn_midi_thread(shared: Arc<SharedParams>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        use midir::MidiInput;
+
+        let midi_in = match MidiInput::new("synth-builder-midi-in") {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("audio_engine: failed to init MIDI input: {e}");
+                return;
+            }
+        };
+
+        let ports = midi_in.ports();
+        let Some(port) = ports.first() else {
+            eprintln!("audio_engine: no MIDI input port found, MIDI thread idling silently");
+            return;
+        };
+        let port_name = midi_in
+            .port_name(port)
+            .unwrap_or_else(|_| "unknown".to_string());
+
+        let shared_for_status = shared.clone();
+        let note_stack = std::sync::Mutex::new(NoteStack::default());
+        let conn = midi_in.connect(
+            port,
+            "synth-builder-midi-in-conn",
+            move |_timestamp, message, _| {
+                let Some((is_on, note, velocity)) = parse_note_message(message) else {
+                    return;
+                };
+                let mut stack = note_stack.lock().unwrap();
+                let action = if is_on {
+                    stack.note_on(note, velocity)
+                } else {
+                    stack.note_off(note)
+                };
+                apply_note_action(&shared, action);
+            },
+            (),
+        );
+
+        match conn {
+            Ok(_conn) => {
+                eprintln!("audio_engine: MIDI input connected: {port_name}");
+                shared_for_status.midi_connected.store(true, Ordering::Relaxed);
+                // 接続(_conn)を生かし続ける必要がある。dropすると切断されるため、ここで保持し続ける。
+                loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
+            }
+            Err(e) => {
+                eprintln!("audio_engine: failed to connect MIDI input '{port_name}': {e}");
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -618,5 +789,108 @@ mod tests {
             max_abs = max_abs.max(process_voice(&mut voice, &shared, sample_rate).abs());
         }
         assert!(max_abs > 0.05, "expected audible output after gate opens, got {max_abs}");
+    }
+
+    #[test]
+    fn midi_note_to_freq_matches_known_pitches() {
+        assert!((midi_note_to_freq(69) - 440.0).abs() < 0.01, "A4 should be 440Hz");
+        assert!((midi_note_to_freq(60) - 261.63).abs() < 0.1, "C4 should be ~261.63Hz");
+        assert!((midi_note_to_freq(81) - 880.0).abs() < 0.1, "A5 should be 880Hz (one octave up)");
+    }
+
+    #[test]
+    fn parse_note_message_handles_on_off_and_velocity_zero() {
+        assert_eq!(parse_note_message(&[0x90, 60, 100]), Some((true, 60, 100)));
+        assert_eq!(parse_note_message(&[0x90, 60, 0]), Some((false, 60, 0)), "note-on velocity 0 is note-off");
+        assert_eq!(parse_note_message(&[0x80, 60, 64]), Some((false, 60, 0)));
+        assert_eq!(parse_note_message(&[0xB0, 7, 100]), None, "control change should be ignored");
+        assert_eq!(parse_note_message(&[0x90, 60]), None, "too short");
+    }
+
+    #[test]
+    fn note_stack_single_note_retriggers_then_silences() {
+        let mut stack = NoteStack::default();
+        let on = stack.note_on(60, 100);
+        assert_eq!(
+            on,
+            NoteAction::Retrigger {
+                freq: midi_note_to_freq(60),
+                velocity: 100.0 / 127.0
+            }
+        );
+
+        let off = stack.note_off(60);
+        assert_eq!(off, NoteAction::Silence);
+    }
+
+    #[test]
+    fn note_stack_second_note_is_legato_not_retrigger() {
+        let mut stack = NoteStack::default();
+        stack.note_on(60, 100);
+        let second = stack.note_on(64, 90);
+        assert_eq!(
+            second,
+            NoteAction::Legato {
+                freq: midi_note_to_freq(64),
+                velocity: 90.0 / 127.0
+            },
+            "playing a second note while the first is still held must not retrigger the envelope"
+        );
+    }
+
+    #[test]
+    fn note_stack_releasing_top_note_falls_back_to_previous() {
+        let mut stack = NoteStack::default();
+        stack.note_on(60, 100); // C4 held
+        stack.note_on(64, 100); // E4 held on top (sounding)
+
+        let off_top = stack.note_off(64);
+        assert_eq!(
+            off_top,
+            NoteAction::FallbackTo {
+                freq: midi_note_to_freq(60)
+            },
+            "releasing the currently-sounding note should fall back to the still-held one"
+        );
+
+        let off_last = stack.note_off(60);
+        assert_eq!(off_last, NoteAction::Silence);
+    }
+
+    #[test]
+    fn note_stack_releasing_a_non_sounding_note_is_ignored() {
+        let mut stack = NoteStack::default();
+        stack.note_on(60, 100);
+        stack.note_on(64, 100); // 64 is now sounding, 60 is held underneath
+
+        let off_bottom = stack.note_off(60);
+        assert_eq!(
+            off_bottom,
+            NoteAction::Ignored,
+            "releasing a held-but-not-sounding note shouldn't change the active pitch"
+        );
+
+        // 64 should still be sounding and releasing it now goes to silence (60 already released).
+        let off_top = stack.note_off(64);
+        assert_eq!(off_top, NoteAction::Silence);
+    }
+
+    #[test]
+    fn note_stack_duplicate_note_on_moves_to_top_without_retrigger() {
+        let mut stack = NoteStack::default();
+        stack.note_on(60, 100);
+        stack.note_on(64, 100);
+        // 60をもう一度押す（レガートのまま、60が最前面へ）
+        let repeat = stack.note_on(60, 80);
+        assert_eq!(
+            repeat,
+            NoteAction::Legato {
+                freq: midi_note_to_freq(60),
+                velocity: 80.0 / 127.0
+            }
+        );
+        // 64は既にholdから除去されているはずなので、離してもIgnored
+        assert_eq!(stack.note_off(64), NoteAction::Ignored);
+        assert_eq!(stack.note_off(60), NoteAction::Silence);
     }
 }

@@ -1,4 +1,4 @@
-use audio_engine::{query_audio_host, spawn_synth_thread, SharedParams, Waveform};
+use audio_engine::{query_audio_host, spawn_midi_thread, spawn_synth_thread, SharedParams, Waveform};
 use bevy::prelude::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -48,6 +48,9 @@ struct SelectedParam(usize);
 #[derive(Component)]
 struct NoteText;
 
+#[derive(Component)]
+struct MidiStatusText;
+
 struct RowRefs {
     name_text: Entity,
     value_text: Entity,
@@ -63,12 +66,13 @@ fn main() {
     // Streamは生成したスレッドに留まる（cpal::Streamは非Send）。JoinHandleはプロセスの
     // 生存期間中スレッドを止めない限り不要なため保持しない（drop してもスレッドは動き続ける）。
     let _ = spawn_synth_thread(shared.clone());
+    let _ = spawn_midi_thread(shared.clone());
 
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "synth-builder — Phase 2".into(),
-                resolution: (560, 560).into(),
+                title: "synth-builder — Phase 3".into(),
+                resolution: (560, 590).into(),
                 ..default()
             }),
             ..default()
@@ -117,6 +121,16 @@ fn setup_ui(mut commands: Commands) {
                 },
                 TextColor(Color::WHITE),
                 NoteText,
+            ));
+
+            root.spawn((
+                Text::new("MIDI: searching..."),
+                TextFont {
+                    font_size: 13.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.6, 0.6, 0.6)),
+                MidiStatusText,
             ));
 
             for (i, name) in PARAM_NAMES.iter().enumerate() {
@@ -314,7 +328,8 @@ fn update_ui_system(
     selected: Res<SelectedParam>,
     rows: Res<ParamRows>,
     mut note_text: Query<&mut Text, With<NoteText>>,
-    mut texts: Query<&mut Text, Without<NoteText>>,
+    mut midi_text: Query<&mut Text, (With<MidiStatusText>, Without<NoteText>)>,
+    mut texts: Query<&mut Text, (Without<NoteText>, Without<MidiStatusText>)>,
     mut colors: Query<&mut TextColor>,
     mut nodes: Query<&mut Node>,
 ) {
@@ -331,6 +346,14 @@ fn update_ui_system(
             format!("Note: {name} ({freq:.1} Hz)")
         } else {
             "Note: -".to_string()
+        };
+    }
+
+    if let Ok(mut text) = midi_text.single_mut() {
+        **text = if params.0.midi_connected.load(Ordering::Relaxed) {
+            "MIDI: connected".to_string()
+        } else {
+            "MIDI: none (keyboard A-K still works)".to_string()
         };
     }
 
