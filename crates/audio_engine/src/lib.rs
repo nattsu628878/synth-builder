@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod graph;
+
 #[derive(Debug, Clone)]
 pub struct AudioHostInfo {
     pub host_id: String,
@@ -462,6 +464,93 @@ pub fn spawn_synth_thread(shared: Arc<SharedParams>) -> std::thread::JoinHandle<
             std::thread::sleep(Duration::from_secs(3600));
         }
     })
+}
+
+/// [`graph::Graph`]と、それに対応する（構築済みの）[`graph::GraphState`]の組。
+/// 構造(トポロジー)を差し替えるたびに、送信側(UIスレッド)がこの単位で作り
+/// オーディオスレッドへ渡す。オーディオスレッド側は受け取って丸ごと入れ替える
+/// だけで、`GraphState`のアロケーション（`Vec`の確保）は一切発生しない。
+pub struct GraphUpdate {
+    pub graph: Arc<graph::Graph>,
+    pub state: graph::GraphState,
+}
+
+impl GraphUpdate {
+    pub fn new(g: graph::Graph) -> Self {
+        let state = graph::GraphState::for_graph(&g);
+        Self { graph: Arc::new(g), state }
+    }
+}
+
+/// [`spawn_synth_thread`]のモジュラー配線版。`GraphUpdate`をSPSCチャンネルで
+/// 受け取り、届いていれば（ノンブロッキングに）丸ごと差し替える。構造変更は
+/// 低頻度なので、差し替え自体のコストは気にしない。パラメータ変更（ノブ操作）は
+/// この関数を経由せず、送信済みの`Arc<graph::Graph>`が持つAtomicへ送信側が直接
+/// 書き込む（ロックフリー、既存の`SharedParams`と同じ考え方）。
+pub fn spawn_graph_synth_thread(
+    initial: GraphUpdate,
+) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<GraphUpdate>) {
+    let (tx, rx) = std::sync::mpsc::channel::<GraphUpdate>();
+
+    let handle = std::thread::spawn(move || {
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            eprintln!("audio_engine: no output device, graph synth thread idling silently");
+            return;
+        };
+        let Ok(supported_config) = device.default_output_config() else {
+            eprintln!("audio_engine: failed to read default output config");
+            return;
+        };
+
+        let sample_format = supported_config.sample_format();
+        let config = supported_config.config();
+        let channels = config.channels as usize;
+        let sample_rate = config.sample_rate.0 as f32;
+
+        let mut current = initial;
+
+        let err_fn = |err| eprintln!("audio stream error: {err}");
+
+        if sample_format != SampleFormat::F32 {
+            eprintln!(
+                "audio_engine: unsupported sample format {sample_format:?}, only f32 output is implemented"
+            );
+            return;
+        }
+
+        let build_result = device.build_output_stream(
+            &config,
+            move |data: &mut [f32], _| {
+                while let Ok(update) = rx.try_recv() {
+                    current = update;
+                }
+                for frame in data.chunks_mut(channels) {
+                    let sample = graph::process_graph(&current.graph, &mut current.state, sample_rate);
+                    for out in frame.iter_mut() {
+                        *out = sample;
+                    }
+                }
+            },
+            err_fn,
+            Some(Duration::from_millis(100)),
+        );
+
+        let Ok(stream) = build_result else {
+            eprintln!("audio_engine: failed to build graph synth output stream");
+            return;
+        };
+        if stream.play().is_err() {
+            eprintln!("audio_engine: failed to start graph synth output stream");
+            return;
+        }
+
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    });
+
+    (handle, tx)
 }
 
 /// オーディオスレッド側だけが持つ、サンプルをまたいで持続する状態（非共有）。

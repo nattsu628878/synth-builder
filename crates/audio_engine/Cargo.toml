@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 cpal = "0.16"
 midir = "0.10"
+petgraph = "0.8.3"
