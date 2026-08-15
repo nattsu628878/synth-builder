@@ -8,7 +8,9 @@
 
 ## 用語定義
 
-| 用語 | 定義 | Bevy/ECSでの対応 |
+> **訂正（2026-08-15）**: 下表の「Bevy/ECSでの対応」列は、UI層をBevyからegui/eframeへ置き換えたことで前提が崩れている（Bevy依存自体を廃止したため、Entity/Component対応は使わない）。実際のRust表現は`crates/patch_model`にプレーンなstruct/enumとして定義した（ECSに寄せず、`examples/patch_canvas.rs`のプロトタイプと同じ流儀）。この列は「当時どう考えていたか」の記録として残す。
+
+| 用語 | 定義 | Bevy/ECSでの対応（廃止・下の訂正注記を参照） |
 |---|---|---|
 | **Module** | 音響処理・制御処理の最小単位（Oscillator, Filter, Envelope, Gain, Destination等） | 1モジュール = 1 Entity |
 | **Param** | Moduleが持つ調整可能な値（周波数、カットオフ等） | Entityに付くComponent（例: `Frequency(f32)`, `Cutoff(f32)`） |
@@ -62,11 +64,11 @@
 
 ## Phase 0のチェックリスト（`md_archives/project_phase_plan.md`から引き継ぎ・更新）
 - [x] 用語定義（Module / Port / Param / Control / Patch / Synth / Workspace）— 本ファイルで完了
-- [ ] Rustでの最小trait/struct定義（旧計画の「TypeScriptによる最小インターフェース定義」をRustへ置換）
+- [x] Rustでの最小trait/struct定義（2026-08-15、`crates/patch_model`。ECS前提だった旧方針から、プレーンなstruct/enumへ変更——上の訂正注記を参照。本ファイルのJSON例をラウンドトリップするテスト3件込み）
 - [x] Audio / Control / UI の責務分離の明文化（スレッド境界含む・本ファイル）
 - [x] 接続ルールの明文化（Port型の区別・本ファイル）
 - [x] JSONベースの保存形式設計（versioning含む）— 本ファイル、sound-effect-studioと共有
-- [ ] READMEとして文章化（リポジトリ直下に無い。本ファイルの内容を要約してREADME.mdを作る）
+- [x] READMEとして文章化（2026-08-15、リポジトリ直下に`README.md`を新規作成）
 
 ## やらないこと（初期、`md_archives/project_phase_plan.md`から変更なし）
 - 無限機能追加

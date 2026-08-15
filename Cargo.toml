@@ -2,6 +2,7 @@
 members = [
     "apps/egui_app",
     "crates/audio_engine",
+    "crates/patch_model",
 ]
 resolver = "2"
 
