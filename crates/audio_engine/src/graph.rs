@@ -17,6 +17,7 @@ use crate::{osc_step, AdsrState, AtomicF32, SvfState, Waveform};
 use petgraph::algo::toposort;
 use petgraph::graph::{DiGraph, NodeIndex};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleKind {
@@ -152,8 +153,15 @@ impl std::error::Error for GraphBuildError {}
 /// 音を鳴らすための「構造」だけを持つ（パラメータのAtomicも内包するが、値の
 /// 読み書きに構造の再構築は不要）。UIスレッドで組み立て、`Arc<Graph>`ごと
 /// オーディオスレッドへ渡す想定。
+///
+/// `modules`は`Arc`で共有する。このMVPではモジュールの追加・削除は無く
+/// （固定5種のまま）、配線(edges)だけを変更してGraphを作り直す場面が
+/// ほとんどなので、**配線を変えるたびにモジュールを作り直すとAtomicパラメータ
+/// (ユーザーが弄ったノブの値)がリセットされてしまう**。同じ`Arc<Vec<ModuleInstance>>`
+/// を使い回して`edges`だけ差し替えれば、パラメータ値を保ったまま配線だけ
+/// 変更できる。
 pub struct Graph {
-    pub modules: Vec<ModuleInstance>,
+    pub modules: Arc<Vec<ModuleInstance>>,
     pub edges: Vec<Edge>,
     eval_order: Vec<usize>,
     output_module: Option<usize>,
@@ -163,7 +171,7 @@ impl Graph {
     /// トポロジカルソート・閉路検出を行い、妥当なら`Graph`を返す。
     /// 出力(Destination)に配線が届いていなくてもエラーにはしない
     /// （その場合`process_graph`は無音を返す）。
-    pub fn build(modules: Vec<ModuleInstance>, edges: Vec<Edge>) -> Result<Self, GraphBuildError> {
+    pub fn build(modules: Arc<Vec<ModuleInstance>>, edges: Vec<Edge>) -> Result<Self, GraphBuildError> {
         for e in &edges {
             if e.from >= modules.len() || e.to >= modules.len() {
                 return Err(GraphBuildError::InvalidEdge);
@@ -171,7 +179,7 @@ impl Graph {
         }
 
         let mut g = DiGraph::<(), ()>::with_capacity(modules.len(), edges.len());
-        for _ in &modules {
+        for _ in modules.iter() {
             g.add_node(());
         }
         for e in &edges {
@@ -185,17 +193,23 @@ impl Graph {
         Ok(Self { modules, edges, eval_order, output_module })
     }
 
-    /// 既定の固定チェーン（Oscillator -> Filter -> Envelope -> Destination、
-    /// LFOも配置）。今までの`SharedParams`版と同じ既定挙動になる、
-    /// Patchタブ起動時の初期グラフ。
-    pub fn default_chain() -> Self {
-        let modules = vec![
+    /// 既定の5モジュール（Oscillator/Filter/Envelope/Destination/LFO、
+    /// この順に0〜4のインデックスを持つ）を新規に作る。Patchタブ起動時に
+    /// 一度だけ呼び、以降は返された`Arc`を使い回して配線だけ変更していく。
+    pub fn default_modules() -> Arc<Vec<ModuleInstance>> {
+        Arc::new(vec![
             ModuleInstance::new(ModuleKind::Oscillator), // 0
             ModuleInstance::new(ModuleKind::Filter),     // 1
             ModuleInstance::new(ModuleKind::Envelope),   // 2
             ModuleInstance::new(ModuleKind::Destination),// 3
             ModuleInstance::new(ModuleKind::Lfo),        // 4 (edgeには乗らない特別扱い)
-        ];
+        ])
+    }
+
+    /// 既定の固定チェーン（Oscillator -> Filter -> Envelope -> Destination）。
+    /// 今までの`SharedParams`版と同じ既定挙動になる、Patchタブ起動時の初期グラフ。
+    pub fn default_chain() -> Self {
+        let modules = Self::default_modules();
         let edges = vec![
             Edge { from: 0, to: 1 },
             Edge { from: 1, to: 2 },
@@ -299,7 +313,7 @@ mod tests {
     use crate::{SharedParams, Voice};
 
     fn set_gate(graph: &Graph, gated: bool) {
-        for m in &graph.modules {
+        for m in graph.modules.iter() {
             if let ModuleParams::Envelope { gate, .. } = &m.params {
                 gate.store(gated, Ordering::Relaxed);
             }
@@ -344,10 +358,10 @@ mod tests {
 
     #[test]
     fn build_rejects_cycles() {
-        let modules = vec![
+        let modules = Arc::new(vec![
             ModuleInstance::new(ModuleKind::Oscillator),
             ModuleInstance::new(ModuleKind::Filter),
-        ];
+        ]);
         let edges = vec![Edge { from: 0, to: 1 }, Edge { from: 1, to: 0 }];
         match Graph::build(modules, edges) {
             Err(GraphBuildError::Cycle) => {}
@@ -357,7 +371,7 @@ mod tests {
 
     #[test]
     fn build_rejects_out_of_range_edges() {
-        let modules = vec![ModuleInstance::new(ModuleKind::Oscillator)];
+        let modules = Arc::new(vec![ModuleInstance::new(ModuleKind::Oscillator)]);
         let edges = vec![Edge { from: 0, to: 5 }];
         match Graph::build(modules, edges) {
             Err(GraphBuildError::InvalidEdge) => {}
@@ -369,15 +383,47 @@ mod tests {
     fn disconnected_modules_produce_silence_without_crashing() {
         // Destinationへ何も配線されていない(孤立ノードだらけの)グラフでも
         // 構築でき、出力は無音(0.0)になる。
-        let modules = vec![
+        let modules = Arc::new(vec![
             ModuleInstance::new(ModuleKind::Oscillator),
             ModuleInstance::new(ModuleKind::Destination),
-        ];
+        ]);
         let graph = Graph::build(modules, vec![]).expect("no edges is still a valid graph");
         let mut state = GraphState::for_graph(&graph);
         for _ in 0..100 {
             let out = process_graph(&graph, &mut state, 48_000.0);
             assert_eq!(out, 0.0);
+        }
+    }
+
+    #[test]
+    fn rewiring_preserves_parameter_values() {
+        // 配線(edges)だけを変えてGraph::buildを呼び直しても、同じArc<Vec<ModuleInstance>>
+        // を渡す限りAtomicパラメータの値は保たれる（ノブを弄った後に配線を
+        // 変えても音色設定がリセットされない、というUI上の要件の裏付け）。
+        let modules = Graph::default_modules();
+        if let ModuleParams::Filter { cutoff, .. } = &modules[1].params {
+            cutoff.store(1234.5, Ordering::Relaxed);
+        }
+
+        let edges_a = vec![Edge { from: 0, to: 1 }];
+        let graph_a = Graph::build(modules.clone(), edges_a).unwrap();
+        if let ModuleParams::Filter { cutoff, .. } = &graph_a.modules[1].params {
+            assert_eq!(cutoff.load(Ordering::Relaxed), 1234.5);
+        } else {
+            panic!("expected Filter module at index 1");
+        }
+
+        // 配線を変えて作り直す(同じmodulesを再利用)。
+        let edges_b = vec![Edge { from: 1, to: 0 }];
+        let graph_b = Graph::build(modules, edges_b).unwrap();
+        if let ModuleParams::Filter { cutoff, .. } = &graph_b.modules[1].params {
+            assert_eq!(
+                cutoff.load(Ordering::Relaxed),
+                1234.5,
+                "rewiring should not reset parameter values"
+            );
+        } else {
+            panic!("expected Filter module at index 1");
         }
     }
 

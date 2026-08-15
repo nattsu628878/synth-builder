@@ -2,6 +2,10 @@
 //! 実際の音声信号には一切繋がらない（ノード名は今のシグナルチェーンの実名を
 //! 借りているだけの見た目）。本体(src/main.rs)・audio_engineには一切触れない。
 //!
+//! **実際に配線が音へ反映されるのは本体の「Patch」タブ**
+//! （`src/main.rs`起動後、上部のSimple/Patch切り替え。実装は`src/patch_ui.rs`）。
+//! こちらはそれ以前の、見た目だけの検証用に残してある。
+//!
 //! 実行: cargo run --example patch_canvas -p synth_app
 
 use eframe::egui;

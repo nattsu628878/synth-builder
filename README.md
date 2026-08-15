@@ -11,17 +11,21 @@
 - **UI**: 当初Bevyだったが、egui/eframe（wgpuでGPU描画）へ置き換え済み。数字キー選択+矢印キー調整という開発者向けUIから、スライダー・クリック可能な鍵盤へ。
 - **音色の保存・復元**: `presets/`へJSON保存・読込（UIにSave/Loadボタン）。演奏状態(音高等)は含めず、音作りのパラメータのみ保存する。
 - **DSP出力の安全性**: フィルタ内部状態のクランプ・NaN/Inf自己復帰、最終出力のクランプを追加済み（極端なパラメータや手編集プリセットでも暴走・無音固着しない）。
+- **モジュラー配線（MVP）**: 「Patch」タブで実際の配線が音に反映される（`crates/audio_engine/src/graph.rs`）。モノフォニック1声・モジュール種別5つ固定のまま、オーディオ信号の経路（Oscillator/Filter/Envelope/Destinationの並び）だけデータ駆動で繋ぎ変えられる。LFOは今まで通り固定の組み込み変調源。MIDIはSimpleタブのみ対応（Patchタブは物理/画面キーボードのみ）。
 - **既知の課題**: cpal（音声）とmidir（MIDI）を同一プロセスで併用すると、このArch機のPipeWire+ALSA互換層で音声出力が無音になる現象が未解決（原因未特定）。
 
 ## 構成
 
 ```
 apps/egui_app/       # UIアプリ本体（パッケージ名 synth_app）
-  src/main.rs         # 鍵盤・パラメータスライダー等、動いているシンセ本体
+  src/main.rs         # Simple/Patchタブ切り替え、鍵盤・パラメータスライダー
   src/preset.rs       # 音色の保存・復元（SharedParams ⇄ patch_model::Synth）
+  src/patch_ui.rs     # 「Patch」タブ: 実際に配線が音に反映されるモジュラーエンジンMVP
   examples/           # 独立した検証用プロトタイプ（本体には影響しない）
-    patch_canvas.rs    # 自由配線キャンバスの見た目だけの試作（実音声には未接続）
-crates/audio_engine/  # DSP・MIDI（cpal + midir）。SharedParamsによるロックフリー共有パラメータ設計
+    patch_canvas.rs    # 自由配線キャンバスの見た目だけの試作（実音声には未接続、Patchタブの前身）
+crates/audio_engine/  # DSP・MIDI（cpal + midir）
+  src/lib.rs           # 固定チェーン版（SharedParams、Simpleタブが使う）
+  src/graph.rs         # モジュラー配線版（Graph/ModuleParams、Patchタブが使う）
 crates/patch_model/   # Phase 0設計語彙（Module/Param/Port/Patch/Synth）の最小Rust表現・JSONパッチ形式
 presets/              # 保存された音色（JSON、gitで管理するかは任意）
 reserch/              # 設計ドキュメント・調査ログ
@@ -49,6 +53,6 @@ cargo test -p audio_engine
 
 ## 次の候補
 
-- 配線キャンバスプロトタイプの実機確認・手応え次第で、モジュール単位で自由に繋ぎ変えられる音声エンジンへの拡張を検討。
 - cpal+midir併用時の無音化バグの原因特定。
+- Patchタブへのポリフォニー・モジュール種別追加・MIDI対応（今はモノフォニック・固定5種・A-K鍵盤のみ）。
 - Phase 4残り: レイアウト固定・スキン・ノブ操作感の最適化・CPU負荷制御（ノイズ・暴走防止は対応済み）。

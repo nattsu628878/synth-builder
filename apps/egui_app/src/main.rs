@@ -1,3 +1,4 @@
+mod patch_ui;
 mod preset;
 
 use audio_engine::{
@@ -5,10 +6,17 @@ use audio_engine::{
     SharedParams, Waveform,
 };
 use eframe::egui;
+use patch_ui::PatchTab;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Simple,
+    Patch,
+}
 
 /// 1オクターブ（白鍵のみ）: A S D F G H J K = C4 D4 E4 F4 G4 A4 B4 C5。
 /// bevy_app版と同じ表・同じキー割り当て（物理キーボード用）。
@@ -29,6 +37,8 @@ struct SynthApp {
     preset_name: String,
     selected_preset: Option<PathBuf>,
     status: String,
+    mode: Mode,
+    patch_tab: PatchTab,
 }
 
 impl SynthApp {
@@ -39,8 +49,35 @@ impl SynthApp {
             preset_name: "my-synth".to_string(),
             selected_preset: None,
             status: String::new(),
+            mode: Mode::Simple,
+            patch_tab: PatchTab::new(),
         }
     }
+}
+
+/// 物理キーボード(A-K)とオンスクリーンボタン、両方を評価する鍵盤入力行。
+/// bevy_app版と同じ「定義順で最後に見つかったものが鳴る」ロジックを踏襲。
+/// `Simple`/`Patch`両モードで共有し、結果の書き込み先だけ呼び出し側で分ける。
+fn keyboard_row(ui: &mut egui::Ui) -> (Option<f32>, &'static str, bool) {
+    let mut freq_to_play: Option<f32> = None;
+    let mut sounding_name = "-";
+    let mut any_active = false;
+
+    ui.horizontal(|ui| {
+        for (key, name, freq) in KEYBOARD_NOTES {
+            let physical_held = ui.ctx().input(|i| i.key_down(key));
+            let button = ui.button(name);
+            let button_held = button.is_pointer_button_down_on();
+
+            if physical_held || button_held {
+                any_active = true;
+                freq_to_play = Some(freq);
+                sounding_name = name;
+            }
+        }
+    });
+
+    (freq_to_play, sounding_name, any_active)
 }
 
 /// f32のAtomicパラメータをスライダーへ橋渡しする小さなヘルパー。
@@ -83,25 +120,28 @@ impl eframe::App for SynthApp {
 
         ui.separator();
 
+        // --- モード切り替え: Simple(既存の固定チェーン、動作実績あり)と
+        //     Patch(自由配線、examples/patch_canvas.rsを実音声に繋いだもの)。
+        //     既定はSimple。両モードのオーディオスレッドは常時起動しているが、
+        //     鍵盤入力を今のモードにしか流さないので、非アクティブ側は
+        //     ゲートが開かず無音のまま（詳細はpatch_ui.rs参照）。
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.mode, Mode::Simple, "Simple");
+            ui.selectable_value(&mut self.mode, Mode::Patch, "Patch");
+        });
+        ui.separator();
+
+        if self.mode == Mode::Patch {
+            let (freq_to_play, _sounding_name, any_active) = keyboard_row(ui);
+            self.patch_tab.set_note(freq_to_play, any_active);
+            ui.separator();
+            self.patch_tab.ui(ui);
+            return;
+        }
+
         // --- 鍵盤入力: 物理キーボード(A-K) と オンスクリーンボタン、両方を評価し
         //     bevy_app版と同じ「定義順で最後に見つかったものが鳴る」ロジックを踏襲。
-        let mut freq_to_play: Option<f32> = None;
-        let mut sounding_name = "-";
-        let mut any_active = false;
-
-        ui.horizontal(|ui| {
-            for (key, name, freq) in KEYBOARD_NOTES {
-                let physical_held = ui.ctx().input(|i| i.key_down(key));
-                let button = ui.button(name);
-                let button_held = button.is_pointer_button_down_on();
-
-                if physical_held || button_held {
-                    any_active = true;
-                    freq_to_play = Some(freq);
-                    sounding_name = name;
-                }
-            }
-        });
+        let (freq_to_play, sounding_name, any_active) = keyboard_row(ui);
 
         if let Some(freq) = freq_to_play {
             self.shared.freq.store(freq, Ordering::Relaxed);
