@@ -297,8 +297,20 @@ pub struct SvfState {
     band: f32,
 }
 
+/// SVF内部状態(low/band)がこの範囲を超えて発散しないようクランプする。
+/// 通常の信号振幅(±1程度)に対して十分な余裕を持たせつつ、極端な
+/// cutoff/resonance変調が連続した場合の暴走を防ぐ（Phase 4「ノイズ・暴走防止」）。
+const SVF_STATE_LIMIT: f32 = 8.0;
+
 impl SvfState {
     pub fn process(&mut self, input: f32, cutoff: f32, resonance: f32, sample_rate: f32) -> f32 {
+        // 何らかの経路でNaN/Infが紛れ込んでいた場合、そこから先ずっと無音のまま
+        // 復帰不能になる（NaNは伝播し続ける）ため、検出したら状態をリセットする。
+        if !self.low.is_finite() || !self.band.is_finite() {
+            self.low = 0.0;
+            self.band = 0.0;
+        }
+
         // f = 2*sin(pi*cutoff/sample_rate) の近似。cutoffがナイキストに近いと不安定になるため
         // 安全域にクランプする（sample_rate/4程度まで）。
         let cutoff = cutoff.clamp(20.0, sample_rate * 0.45);
@@ -307,8 +319,8 @@ impl SvfState {
         let q = (2.0 - resonance.clamp(0.0, 0.95) * 1.95).clamp(0.05, 2.0);
 
         let high = input - self.low - q * self.band;
-        self.band += f * high;
-        self.low += f * self.band;
+        self.band = (self.band + f * high).clamp(-SVF_STATE_LIMIT, SVF_STATE_LIMIT);
+        self.low = (self.low + f * self.band).clamp(-SVF_STATE_LIMIT, SVF_STATE_LIMIT);
         self.low
     }
 }
@@ -489,7 +501,15 @@ pub fn process_voice(voice: &mut Voice, shared: &SharedParams, sample_rate: f32)
         .env
         .process(gate, attack, decay, sustain, release, sample_rate);
 
-    filtered * env * gain * velocity
+    // gain/velocityはUIのスライダーなら0..1に収まるが、手編集したプリセット
+    // JSON等から想定外の値(負・極端に大きい・NaN)が来る経路もあるため、
+    // 最終出力として安全な範囲にクランプする（Phase 4「ノイズ・暴走防止」）。
+    let sample = filtered * env * gain.clamp(0.0, 1.0) * velocity.clamp(0.0, 1.0);
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 fn fill_buffer(data: &mut [f32], channels: usize, shared: &SharedParams, voice: &mut Voice, sample_rate: f32) {
@@ -892,5 +912,62 @@ mod tests {
         // 64は既にholdから除去されているはずなので、離してもIgnored
         assert_eq!(stack.note_off(64), NoteAction::Ignored);
         assert_eq!(stack.note_off(60), NoteAction::Silence);
+    }
+
+    #[test]
+    fn svf_state_stays_bounded_under_extreme_rapid_modulation() {
+        // レゾナンス最大付近＋カットオフを毎サンプル極端に振る、という
+        // 「配った先の誰かが試しそうな」意地悪な入力でも内部状態(low/band)が
+        // 発散しないことを確認する。
+        let sample_rate = 48_000.0;
+        let mut filter = SvfState::default();
+        let mut phase = 0.0f32;
+        for i in 0..20_000 {
+            let input = osc_step(&mut phase, 220.0, sample_rate, Waveform::Square);
+            // cutoffをナイキスト付近と可聴下限の間で毎サンプル往復させる。
+            let cutoff = if i % 2 == 0 { 19_000.0 } else { 25.0 };
+            let out = filter.process(input, cutoff, 0.95, sample_rate);
+            assert!(out.is_finite(), "SVF output became non-finite at sample {i}");
+            assert!(
+                out.abs() < 1_000.0,
+                "SVF output diverged at sample {i}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn svf_state_recovers_from_injected_nan() {
+        // 何らかの経路でNaNが紛れ込んでも、次のprocess()呼び出しで復帰し、
+        // 無音のまま固まってしまわないことを確認する（NaNは伝播し続けるため）。
+        let mut filter = SvfState { low: f32::NAN, band: f32::INFINITY };
+        let out = filter.process(0.5, 1000.0, 0.3, 48_000.0);
+        assert!(out.is_finite(), "expected recovery from injected NaN/Inf, got {out}");
+    }
+
+    #[test]
+    fn process_voice_output_is_always_finite_and_within_unit_range() {
+        // 手編集されたプリセットJSON等から来た「あり得ない」値（負のgain、
+        // 極端なlfo_depth等）でも、最終出力が[-1, 1]かつ有限であることを保証する。
+        let shared = SharedParams::new();
+        shared.gate.store(true, Ordering::Relaxed);
+        shared.freq.store(440.0, Ordering::Relaxed);
+        shared.gain.store(999.0, Ordering::Relaxed); // 本来は0..1、UI外からの逸脱を模擬
+        shared.velocity.store(-5.0, Ordering::Relaxed); // 同上
+        shared.cutoff.store(50_000.0, Ordering::Relaxed); // ナイキスト超え
+        shared.resonance.store(1.0, Ordering::Relaxed);
+        shared.lfo_depth.store(100.0, Ordering::Relaxed); // 通常0..1想定
+        shared.lfo_rate.store(15.0, Ordering::Relaxed);
+        shared.attack.store(0.0, Ordering::Relaxed);
+
+        let mut voice = Voice::default();
+        let sample_rate = 48_000.0;
+        for i in 0..10_000 {
+            let sample = process_voice(&mut voice, &shared, sample_rate);
+            assert!(sample.is_finite(), "output became non-finite at sample {i}");
+            assert!(
+                (-1.0..=1.0).contains(&sample),
+                "output left [-1, 1] at sample {i}: {sample}"
+            );
+        }
     }
 }
