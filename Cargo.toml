@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    "apps/bevy_app",
+    "apps/egui_app",
     "crates/audio_engine",
 ]
 resolver = "2"

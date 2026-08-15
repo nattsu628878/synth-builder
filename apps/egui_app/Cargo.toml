@@ -5,4 +5,4 @@ edition = "2024"
 
 [dependencies]
 audio_engine = { path = "../../crates/audio_engine" }
-bevy = "0.17.2"
+eframe = "0.36.1"
