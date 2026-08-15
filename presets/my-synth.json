@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "id": "my-synth",
+  "modules": [
+    {
+      "id": "osc",
+      "type": "Oscillator",
+      "params": {
+        "waveform": "Triangle"
+      }
+    },
+    {
+      "id": "filter",
+      "type": "Filter",
+      "params": {
+        "cutoff": 5500.0,
+        "resonance": 0.3
+      }
+    },
+    {
+      "id": "envelope",
+      "type": "Envelope",
+      "params": {
+        "attack": 0.01,
+        "sustain": 0.7,
+        "decay": 0.15,
+        "release": 0.2
+      }
+    },
+    {
+      "id": "lfo",
+      "type": "LFO",
+      "params": {
+        "rate": 2.0,
+        "depth": 0.0
+      }
+    },
+    {
+      "id": "output",
+      "type": "Destination",
+      "params": {
+        "gain": 0.65
+      }
+    }
+  ],
+  "connections": [
+    {
+      "from": "osc.audioOut",
+      "to": "filter.audioIn"
+    },
+    {
+      "from": "lfo.controlOut",
+      "to": "filter.cutoffIn"
+    },
+    {
+      "from": "filter.audioOut",
+      "to": "envelope.audioIn"
+    },
+    {
+      "from": "envelope.audioOut",
+      "to": "output.audioIn"
+    }
+  ],
+  "ui": {
+    "modules": {}
+  }
+}
