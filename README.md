@@ -9,6 +9,7 @@
 - **Phase 2（音色を作れる）**: 波形4種＋State Variable Filter＋ADSR＋LFO。
 - **Phase 3（演奏できる）**: モノフォニック鍵盤ロジック（Retrigger/Legato/フォールバック）、MIDI入力対応。
 - **UI**: 当初Bevyだったが、egui/eframe（wgpuでGPU描画）へ置き換え済み。数字キー選択+矢印キー調整という開発者向けUIから、スライダー・クリック可能な鍵盤へ。
+- **音色の保存・復元**: `presets/`へJSON保存・読込（UIにSave/Loadボタン）。演奏状態(音高等)は含めず、音作りのパラメータのみ保存する。
 - **既知の課題**: cpal（音声）とmidir（MIDI）を同一プロセスで併用すると、このArch機のPipeWire+ALSA互換層で音声出力が無音になる現象が未解決（原因未特定）。
 
 ## 構成
@@ -16,10 +17,12 @@
 ```
 apps/egui_app/       # UIアプリ本体（パッケージ名 synth_app）
   src/main.rs         # 鍵盤・パラメータスライダー等、動いているシンセ本体
+  src/preset.rs       # 音色の保存・復元（SharedParams ⇄ patch_model::Synth）
   examples/           # 独立した検証用プロトタイプ（本体には影響しない）
     patch_canvas.rs    # 自由配線キャンバスの見た目だけの試作（実音声には未接続）
 crates/audio_engine/  # DSP・MIDI（cpal + midir）。SharedParamsによるロックフリー共有パラメータ設計
 crates/patch_model/   # Phase 0設計語彙（Module/Param/Port/Patch/Synth）の最小Rust表現・JSONパッチ形式
+presets/              # 保存された音色（JSON、gitで管理するかは任意）
 reserch/              # 設計ドキュメント・調査ログ
   phase0_vocabulary.md # 用語定義・スレッド境界・JSONパッチ形式の詳細な設計ドキュメント
 ```
@@ -47,5 +50,4 @@ cargo test -p audio_engine
 
 - 配線キャンバスプロトタイプの実機確認・手応え次第で、モジュール単位で自由に繋ぎ変えられる音声エンジンへの拡張を検討。
 - cpal+midir併用時の無音化バグの原因特定。
-- Phase 2残り: 複数プリセットの保存/読込。
 - Phase 4: レイアウト固定・スキン・CPU負荷制御・安定性。
