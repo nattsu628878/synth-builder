@@ -1,8 +1,11 @@
+mod preset;
+
 use audio_engine::{
     query_audio_host, spawn_midi_thread, spawn_synth_thread, AtomicF32, AudioHostInfo,
     SharedParams, Waveform,
 };
 use eframe::egui;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,11 +26,20 @@ const KEYBOARD_NOTES: [(egui::Key, &str, f32); 8] = [
 struct SynthApp {
     shared: Arc<SharedParams>,
     host_info: AudioHostInfo,
+    preset_name: String,
+    selected_preset: Option<PathBuf>,
+    status: String,
 }
 
 impl SynthApp {
     fn new(shared: Arc<SharedParams>, host_info: AudioHostInfo) -> Self {
-        Self { shared, host_info }
+        Self {
+            shared,
+            host_info,
+            preset_name: "my-synth".to_string(),
+            selected_preset: None,
+            status: String::new(),
+        }
     }
 }
 
@@ -143,6 +155,61 @@ impl eframe::App for SynthApp {
         param_slider(ui, "LFO Rate", &self.shared.lfo_rate, 0.1..=15.0, true, " Hz");
         param_slider(ui, "LFO Depth", &self.shared.lfo_depth, 0.0..=1.0, false, "");
         param_slider(ui, "Gain", &self.shared.gain, 0.0..=1.0, false, "");
+
+        ui.separator();
+
+        // --- 音色（タイムブレ）の保存・復元。演奏状態(freq/gate等)は対象外
+        //     （preset.rsのsnapshot/apply参照）。
+        ui.horizontal(|ui| {
+            ui.label("Preset name:");
+            ui.text_edit_singleline(&mut self.preset_name);
+            if ui.button("Save").clicked() {
+                let synth = preset::snapshot(&self.shared, self.preset_name.trim());
+                match preset::save_to_file(&synth, &preset::default_presets_dir()) {
+                    Ok(path) => self.status = format!("Saved: {}", path.display()),
+                    Err(e) => self.status = format!("Save failed: {e}"),
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            let presets = preset::list_presets(&preset::default_presets_dir());
+            let selected_label = self
+                .selected_preset
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "(select a preset)".to_string());
+
+            egui::ComboBox::from_label("")
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    for path in &presets {
+                        let label = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        ui.selectable_value(&mut self.selected_preset, Some(path.clone()), label);
+                    }
+                });
+
+            let load_enabled = self.selected_preset.is_some();
+            if ui.add_enabled(load_enabled, egui::Button::new("Load")).clicked()
+                && let Some(path) = &self.selected_preset
+            {
+                match preset::load_from_file(path) {
+                    Ok(synth) => {
+                        preset::apply(&synth, &self.shared);
+                        self.status = format!("Loaded: {}", path.display());
+                    }
+                    Err(e) => self.status = format!("Load failed: {e}"),
+                }
+            }
+        });
+
+        if !self.status.is_empty() {
+            ui.small(&self.status);
+        }
     }
 }
 
