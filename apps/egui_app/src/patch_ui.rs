@@ -107,8 +107,8 @@ impl PatchTab {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            "ノードをドラッグで移動 / 右の丸からドラッグで配線 / 背景ドラッグでパン / \
-             クリックでパラメータ表示（MIDI未対応、A-K鍵盤のみ）",
+            "ノードをドラッグで移動 / 右の丸からドラッグで配線 / 配線をクリックで削除 / \
+             背景ドラッグでパン / ノードをクリックでパラメータ表示（MIDI未対応、A-K鍵盤のみ）",
         );
         ui.horizontal(|ui| {
             if ui.button("配線をリセット").clicked() {
@@ -240,10 +240,37 @@ impl PatchTab {
             self.selected = Some(idx);
         }
 
-        for &(from, to) in &self.connections {
+        // 配線の削除: ワイヤーにカーソルを近づけるとハイライトし、クリックで削除する。
+        let hover_pos = ui.ctx().pointer_hover_pos();
+        let hovered_wire = self.drag_wire.is_none().then(|| {
+            hover_pos.and_then(|p| {
+                self.connections.iter().position(|&(from, to)| {
+                    let a = egui::Rect::from_min_size(self.node_pos[from] + offset, NODE_SIZE)
+                        .right_center();
+                    let b = egui::Rect::from_min_size(self.node_pos[to] + offset, NODE_SIZE)
+                        .left_center();
+                    point_near_bezier(a, b, p, PORT_RADIUS * 1.5)
+                })
+            })
+        }).flatten();
+
+        for (i, &(from, to)) in self.connections.iter().enumerate() {
             let a = egui::Rect::from_min_size(self.node_pos[from] + offset, NODE_SIZE).right_center();
             let b = egui::Rect::from_min_size(self.node_pos[to] + offset, NODE_SIZE).left_center();
-            draw_wire(&painter, a, b, egui::Color32::from_rgb(150, 210, 255));
+            let color = if hovered_wire == Some(i) {
+                egui::Color32::from_rgb(255, 140, 140)
+            } else {
+                egui::Color32::from_rgb(150, 210, 255)
+            };
+            draw_wire(&painter, a, b, color);
+        }
+
+        if let Some(i) = hovered_wire
+            && clicked_node.is_none()
+            && ui.input(|inp| inp.pointer.primary_clicked())
+        {
+            self.connections.remove(i);
+            self.rebuild_and_send();
         }
 
         if let Some(drag) = &self.drag_wire {
@@ -292,10 +319,13 @@ fn slider(
     }
 }
 
-fn draw_wire(painter: &egui::Painter, from: egui::Pos2, to: egui::Pos2, color: egui::Color32) {
+fn bezier_control_points(from: egui::Pos2, to: egui::Pos2) -> (egui::Pos2, egui::Pos2) {
     let dx = ((to.x - from.x).abs() * 0.5).max(30.0);
-    let c1 = from + egui::vec2(dx, 0.0);
-    let c2 = to - egui::vec2(dx, 0.0);
+    (from + egui::vec2(dx, 0.0), to - egui::vec2(dx, 0.0))
+}
+
+fn draw_wire(painter: &egui::Painter, from: egui::Pos2, to: egui::Pos2, color: egui::Color32) {
+    let (c1, c2) = bezier_control_points(from, to);
     let bezier = egui::epaint::CubicBezierShape::from_points_stroke(
         [from, c1, c2, to],
         false,
@@ -303,4 +333,53 @@ fn draw_wire(painter: &egui::Painter, from: egui::Pos2, to: egui::Pos2, color: e
         egui::Stroke::new(2.5, color),
     );
     painter.add(bezier);
+}
+
+fn cubic_bezier_point(p0: egui::Pos2, p1: egui::Pos2, p2: egui::Pos2, p3: egui::Pos2, t: f32) -> egui::Pos2 {
+    let mt = 1.0 - t;
+    let (a, b, c, d) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
+    egui::pos2(
+        a * p0.x + b * p1.x + c * p2.x + d * p3.x,
+        a * p0.y + b * p1.y + c * p2.y + d * p3.y,
+    )
+}
+
+/// ワイヤー削除のクリック当たり判定: `point`が`from`→`to`のベジェ曲線上
+/// (`threshold`px以内)にあるかを、曲線をサンプリングして近似判定する。
+fn point_near_bezier(from: egui::Pos2, to: egui::Pos2, point: egui::Pos2, threshold: f32) -> bool {
+    let (c1, c2) = bezier_control_points(from, to);
+    const SAMPLES: u32 = 24;
+    (0..=SAMPLES).any(|i| {
+        let t = i as f32 / SAMPLES as f32;
+        cubic_bezier_point(from, c1, c2, to, t).distance(point) < threshold
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_on_straight_wire_is_detected() {
+        let from = egui::pos2(0.0, 0.0);
+        let to = egui::pos2(200.0, 0.0);
+        // 直線に近いケース(dxがdyを圧倒)では曲線はほぼfrom-to線分に一致する。
+        assert!(point_near_bezier(from, to, egui::pos2(100.0, 0.0), 5.0));
+    }
+
+    #[test]
+    fn point_far_from_wire_is_not_detected() {
+        let from = egui::pos2(0.0, 0.0);
+        let to = egui::pos2(200.0, 0.0);
+        assert!(!point_near_bezier(from, to, egui::pos2(100.0, 100.0), 5.0));
+    }
+
+    #[test]
+    fn point_near_curved_wire_endpoint_is_detected() {
+        // fromとtoが縦にずれている(曲線が大きく湾曲する)ケースでも端点付近は検出できる。
+        let from = egui::pos2(0.0, 0.0);
+        let to = egui::pos2(50.0, 200.0);
+        assert!(point_near_bezier(from, to, from, 1.0));
+        assert!(point_near_bezier(from, to, to, 1.0));
+    }
 }
