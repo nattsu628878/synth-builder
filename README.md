@@ -12,6 +12,7 @@
 - **音色の保存・復元**: `presets/`へJSON保存・読込（UIにSave/Loadボタン）。演奏状態(音高等)は含めず、音作りのパラメータのみ保存する。
 - **DSP出力の安全性**: フィルタ内部状態のクランプ・NaN/Inf自己復帰、最終出力のクランプを追加済み（極端なパラメータや手編集プリセットでも暴走・無音固着しない）。
 - **モジュラー配線（MVP）**: 「Patch」タブで実際の配線が音に反映される（`crates/audio_engine/src/graph.rs`）。モノフォニック1声・モジュール種別5つ固定のまま、オーディオ信号の経路（Oscillator/Filter/Envelope/Destinationの並び）だけデータ駆動で繋ぎ変えられる。配線はクリックで個別削除できる。LFOは今まで通り固定の組み込み変調源。MIDIはSimpleタブのみ対応（Patchタブは物理/画面キーボードのみ）。
+- **スキン**: `#628878`（nattsuの個人識別色）を基調にしたテーマを`apps/egui_app/src/theme.rs`で全体に適用。eguiの既定ダークテーマ（青系アクセント）を置き換え、Patchタブのキャンバス配色もこれに合わせて統一。
 - **既知の課題**: cpal（音声）とmidir（MIDI）を同一プロセスで併用すると、このArch機のPipeWire+ALSA互換層で音声出力が無音になる現象が未解決（原因未特定）。
 
 ## 構成
@@ -21,6 +22,7 @@ apps/egui_app/       # UIアプリ本体（パッケージ名 synth_app）
   src/main.rs         # Simple/Patchタブ切り替え、鍵盤・パラメータスライダー
   src/preset.rs       # 音色の保存・復元（SharedParams ⇄ patch_model::Synth）
   src/patch_ui.rs     # 「Patch」タブ: 実際に配線が音に反映されるモジュラーエンジンMVP
+  src/theme.rs        # #628878基調のテーマ・配色定数
   examples/           # 独立した検証用プロトタイプ（本体には影響しない）
     patch_canvas.rs    # 自由配線キャンバスの見た目だけの試作（実音声には未接続、Patchタブの前身）
 crates/audio_engine/  # DSP・MIDI（cpal + midir）
@@ -55,4 +57,5 @@ cargo test -p audio_engine
 
 - cpal+midir併用時の無音化バグの原因特定（MIDIキーボードが手元に無いため保留中）。
 - Patchタブへのポリフォニー・モジュール種別追加・MIDI対応（今はモノフォニック・固定5種・A-K鍵盤のみ）。
-- Phase 4残り: レイアウト固定・スキン・ノブ操作感の最適化・CPU負荷制御（ノイズ・暴走防止は対応済み）。
+- Phase 4残り: レイアウト固定・ノブ操作感の最適化・CPU負荷制御（ノイズ・暴走防止・スキンは対応済み）。
+- 本人による実機確認（まとめて後で）: Patchタブの配線変更・配線削除・新テーマの見た目。

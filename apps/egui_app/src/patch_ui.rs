@@ -8,6 +8,7 @@
 //! オーディオスレッドへ送る（`modules`はArcで使い回すのでパラメータ値は
 //! 保たれる）。
 
+use crate::theme;
 use audio_engine::graph::{Edge, Graph, ModuleInstance, ModuleParams};
 use audio_engine::{spawn_graph_synth_thread, AtomicF32, GraphUpdate};
 use eframe::egui;
@@ -116,7 +117,7 @@ impl PatchTab {
                 self.rebuild_and_send();
             }
             if !self.error.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(255, 140, 140), &self.error);
+                ui.colored_label(theme::WIRE_DELETE_HOVER, &self.error);
             }
         });
         ui.separator();
@@ -201,9 +202,9 @@ impl PatchTab {
             let rect = egui::Rect::from_min_size(self.node_pos[idx] + offset, NODE_SIZE);
 
             let fill = if self.selected == Some(idx) {
-                egui::Color32::from_rgb(70, 95, 85)
+                theme::NODE_FILL_SELECTED
             } else {
-                egui::Color32::from_rgb(45, 65, 58)
+                theme::NODE_FILL
             };
             painter.rect_filled(rect, 6.0, fill);
             painter.rect_stroke(
@@ -228,11 +229,11 @@ impl PatchTab {
                 if out_resp.drag_started() {
                     self.drag_wire = Some(DragWire { from_node: idx, from_pos: out_pos });
                 }
-                painter.circle_filled(out_pos, PORT_RADIUS, egui::Color32::from_rgb(120, 200, 160));
+                painter.circle_filled(out_pos, PORT_RADIUS, theme::PORT_OUT);
 
                 let in_pos = rect.left_center();
                 input_ports.push((idx, in_pos));
-                painter.circle_filled(in_pos, PORT_RADIUS, egui::Color32::from_rgb(200, 160, 120));
+                painter.circle_filled(in_pos, PORT_RADIUS, theme::PORT_IN);
             }
         }
 
@@ -258,9 +259,9 @@ impl PatchTab {
             let a = egui::Rect::from_min_size(self.node_pos[from] + offset, NODE_SIZE).right_center();
             let b = egui::Rect::from_min_size(self.node_pos[to] + offset, NODE_SIZE).left_center();
             let color = if hovered_wire == Some(i) {
-                egui::Color32::from_rgb(255, 140, 140)
+                theme::WIRE_DELETE_HOVER
             } else {
-                egui::Color32::from_rgb(150, 210, 255)
+                theme::WIRE_NORMAL
             };
             draw_wire(&painter, a, b, color);
         }
@@ -275,7 +276,7 @@ impl PatchTab {
 
         if let Some(drag) = &self.drag_wire {
             let cur = ui.ctx().pointer_latest_pos().unwrap_or(drag.from_pos);
-            draw_wire(&painter, drag.from_pos, cur, egui::Color32::from_rgb(255, 220, 140));
+            draw_wire(&painter, drag.from_pos, cur, theme::WIRE_DRAGGING);
 
             if ui.input(|i| i.pointer.primary_released()) {
                 let hit = input_ports

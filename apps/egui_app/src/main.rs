@@ -1,5 +1,6 @@
 mod patch_ui;
 mod preset;
+mod theme;
 
 use audio_engine::{
     query_audio_host, spawn_midi_thread, spawn_synth_thread, AtomicF32, AudioHostInfo,
@@ -269,6 +270,9 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "synth-builder",
         options,
-        Box::new(move |_cc| Ok(Box::new(SynthApp::new(shared, host_info)))),
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(SynthApp::new(shared, host_info)))
+        }),
     )
 }
